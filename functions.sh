@@ -956,6 +956,226 @@ function normalize_CPU_temperature_source() {
   printf '%s' "$VALUE"
 }
 
+# Returns one "<vendor>:<device> <integer temperature>" record per detected GPU, using "-" for an
+# identified device whose reading is unavailable. Intel presence comes from intel_gpu_top -L while its
+# readings come from sensors; each device contributes its hottest temperature sensor.
+function retrieve_GPU_temperatures() {
+  local GPU_DATA=""
+  local RAW_DATA=""
+  local PARSED_DATA=""
+  local INTEL_GPU_DETECTED=false
+  local INCLUDE_AMD_SENSORS=true
+
+  if command -v intel_gpu_top > /dev/null 2>&1; then
+    RAW_DATA=$(intel_gpu_top -L 2>/dev/null)
+    if grep -qi "Intel" <<<"$RAW_DATA"; then
+      INTEL_GPU_DETECTED=true
+    fi
+  fi
+
+  if command -v rocm-smi > /dev/null 2>&1; then
+    INCLUDE_AMD_SENSORS=false
+  fi
+
+  if command -v sensors > /dev/null 2>&1; then
+    RAW_DATA=$(sensors -u 2>/dev/null)
+    PARSED_DATA=$(awk -v INCLUDE_INTEL="$INTEL_GPU_DETECTED" -v INCLUDE_AMD="$INCLUDE_AMD_SENSORS" '
+      /^[^[:space:]]/ {
+        if ($0 ~ /^Adapter:/ || $0 ~ /:[[:space:]]*$/) next
+        CHIP = $0
+        LOWERCASE_CHIP = tolower(CHIP)
+        if (INCLUDE_INTEL == "true" && LOWERCASE_CHIP ~ /i915|(^|[-_])xe/) {
+          VENDOR = "intel"
+          IS_GPU = 1
+        } else if (INCLUDE_AMD == "true" && LOWERCASE_CHIP ~ /amdgpu/) {
+          VENDOR = "amd"
+          IS_GPU = 1
+        } else {
+          IS_GPU = 0
+        }
+      }
+      IS_GPU && /^[[:space:]]*temp[0-9]+_input:/ {
+        VALUE = $2
+        IDENTIFIER = VENDOR ":" CHIP
+        if (!(IDENTIFIER in found)) {
+          found[IDENTIFIER] = 1
+          has_value[IDENTIFIER] = 0
+        }
+        if (VALUE ~ /^-?[0-9]+([.][0-9]+)?$/) {
+          if (!has_value[IDENTIFIER] || VALUE + 0 > hottest[IDENTIFIER]) hottest[IDENTIFIER] = VALUE + 0
+          has_value[IDENTIFIER] = 1
+        }
+      }
+      END {
+        for (IDENTIFIER in found) {
+          if (has_value[IDENTIFIER]) printf "%s %d\n", IDENTIFIER, hottest[IDENTIFIER]
+          else printf "%s -\n", IDENTIFIER
+        }
+      }
+    ' <<<"$RAW_DATA")
+    if $INTEL_GPU_DETECTED && ! grep -q '^intel:' <<<"$PARSED_DATA"; then
+      PARSED_DATA="intel:unavailable -"
+    fi
+    GPU_DATA+="$PARSED_DATA"$'\n'
+  fi
+
+  if command -v nvidia-smi > /dev/null 2>&1; then
+    RAW_DATA=$(nvidia-smi --query-gpu=index,temperature.gpu --format=csv,noheader,nounits 2>/dev/null)
+    PARSED_DATA=$(awk -F, '
+      {
+        GPU = $1
+        TEMP = $2
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", GPU)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", TEMP)
+        if (GPU ~ /^[0-9]+$/) {
+          if (TEMP ~ /^-?[0-9]+([.][0-9]+)?$/) printf "nvidia:%s %d\n", GPU, TEMP
+          else printf "nvidia:%s -\n", GPU
+        }
+      }
+    ' <<<"$RAW_DATA")
+    GPU_DATA+="$PARSED_DATA"$'\n'
+  fi
+
+  if command -v rocm-smi > /dev/null 2>&1; then
+    RAW_DATA=$(rocm-smi --showtemp 2>/dev/null)
+    PARSED_DATA=$(awk '
+      tolower($0) ~ /temperature/ && match($0, /GPU\[[0-9]+\]/) {
+        GPU = substr($0, RSTART, RLENGTH)
+        VALUE = $0
+        sub(/^.*:[[:space:]]*/, "", VALUE)
+        gsub(/[[:space:]]/, "", VALUE)
+        if (!(GPU in found)) {
+          found[GPU] = 1
+          has_value[GPU] = 0
+        }
+        if (VALUE ~ /^-?[0-9]+([.][0-9]+)?$/) {
+          if (!has_value[GPU] || VALUE + 0 > hottest[GPU]) hottest[GPU] = VALUE + 0
+          has_value[GPU] = 1
+        }
+      }
+      END {
+        for (GPU in found) {
+          if (has_value[GPU]) printf "amd:%s %d\n", GPU, hottest[GPU]
+          else printf "amd:%s -\n", GPU
+        }
+      }
+    ' <<<"$RAW_DATA")
+    GPU_DATA+="$PARSED_DATA"$'\n'
+  fi
+
+  GPU_DATA=$(printf '%s' "$GPU_DATA" | sort -t ' ' -k1,1)
+  printf '%s' "$GPU_DATA"
+}
+
+# Validate a configured GPU temperature threshold rather than silently accepting a value the GPU can
+# never reach, which would leave the fan curve at FAN_SPEED indefinitely.
+# Usage : validate_GPU_temperature_threshold_parameter "$PARAMETER_NAME" "$VALUE"
+function validate_GPU_temperature_threshold_parameter() {
+  local -r PARAMETER_NAME="$1"
+  local -r VALUE="$2"
+  local -r ACCEPTED_RANGE="a temperature in degrees Celsius between ${MINIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD} and ${MAXIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD}"
+
+  if [[ ! "$VALUE" =~ ^[0-9]{1,3}$ ]]; then
+    print_configuration_error_and_exit "$PARAMETER_NAME" "$VALUE" "$ACCEPTED_RANGE"
+  fi
+
+  local -r DECIMAL_VALUE=$((10#$VALUE))
+  if [ "$DECIMAL_VALUE" -lt "$MINIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD" ] || [ "$DECIMAL_VALUE" -gt "$MAXIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD" ]; then
+    print_configuration_error_and_exit "$PARAMETER_NAME" "${DECIMAL_VALUE}°C" "$ACCEPTED_RANGE"
+  fi
+}
+
+# Validate the point at which the GPU ramp starts, using the same plausible temperature window as its
+# endpoint.
+# Usage : validate_GPU_temperature_threshold_to_start_line_interpolation_parameter "$PARAMETER_NAME" "$VALUE"
+function validate_GPU_temperature_threshold_to_start_line_interpolation_parameter() {
+  local -r PARAMETER_NAME="$1"
+  local -r VALUE="$2"
+  local -r ACCEPTED_RANGE="a temperature in degrees Celsius between ${MINIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD} and ${MAXIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD}"
+
+  if [[ ! "$VALUE" =~ ^[0-9]{1,3}$ ]]; then
+    print_configuration_error_and_exit "$PARAMETER_NAME" "$VALUE" "$ACCEPTED_RANGE"
+  fi
+
+  local -r DECIMAL_VALUE=$((10#$VALUE))
+  if [ "$DECIMAL_VALUE" -lt "$MINIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD" ] || [ "$DECIMAL_VALUE" -gt "$MAXIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD" ]; then
+    print_configuration_error_and_exit "$PARAMETER_NAME" "${DECIMAL_VALUE}°C" "$ACCEPTED_RANGE"
+  fi
+}
+
+# Parse each device record emitted by retrieve_GPU_temperatures(), retain its identity across cycles, and
+# fail safe if a previously detected GPU disappears or stops returning a usable integer temperature.
+# A machine with no GPU at startup remains CPU-only; a GPU that appears later is added to the monitored set.
+# Usage : update_GPU_temperature_readings "$GPU_DATA"
+function update_GPU_temperature_readings() {
+  local -r GPU_DATA="$1"
+  local IDENTIFIER TEMPERATURE INDEX
+  local -a CURRENT_IDENTIFIERS=()
+  local -a CURRENT_TEMPERATURES=()
+  local HAS_DUPLICATE=false
+
+  GPU_TEMPERATURE_IDENTIFIERS=()
+  GPU_TEMPERATURES=()
+  GPU_TEMPERATURE_READINGS_VALID=true
+
+  while IFS=' ' read -r IDENTIFIER TEMPERATURE; do
+    [ -n "$IDENTIFIER" ] || continue
+
+    if [[ " ${CURRENT_IDENTIFIERS[*]} " == *" $IDENTIFIER "* ]]; then
+      HAS_DUPLICATE=true
+      GPU_TEMPERATURE_READINGS_VALID=false
+      continue
+    fi
+
+    CURRENT_IDENTIFIERS+=("$IDENTIFIER")
+    CURRENT_TEMPERATURES+=("$TEMPERATURE")
+  done <<<"$GPU_DATA"
+
+  if [ "$HAS_DUPLICATE" == "true" ]; then
+    return 1
+  fi
+
+  if [[ " ${DETECTED_GPU_IDENTIFIERS[*]} " == *" intel:unavailable "* ]] \
+    && [[ " ${CURRENT_IDENTIFIERS[*]} " == *" intel:"* ]] \
+    && [[ " ${CURRENT_IDENTIFIERS[*]} " != *" intel:unavailable "* ]]; then
+    local -a IDENTIFIERS_WITHOUT_PLACEHOLDER=()
+    for IDENTIFIER in "${DETECTED_GPU_IDENTIFIERS[@]}"; do
+      [ "$IDENTIFIER" == "intel:unavailable" ] || IDENTIFIERS_WITHOUT_PLACEHOLDER+=("$IDENTIFIER")
+    done
+    DETECTED_GPU_IDENTIFIERS=("${IDENTIFIERS_WITHOUT_PLACEHOLDER[@]}")
+  fi
+
+  if (( ${#DETECTED_GPU_IDENTIFIERS[@]} == 0 )); then
+    DETECTED_GPU_IDENTIFIERS=("${CURRENT_IDENTIFIERS[@]}")
+  else
+    for IDENTIFIER in "${DETECTED_GPU_IDENTIFIERS[@]}"; do
+      if [[ " ${CURRENT_IDENTIFIERS[*]} " != *" $IDENTIFIER "* ]]; then
+        GPU_TEMPERATURE_READINGS_VALID=false
+      fi
+    done
+    for IDENTIFIER in "${CURRENT_IDENTIFIERS[@]}"; do
+      if [[ " ${DETECTED_GPU_IDENTIFIERS[*]} " != *" $IDENTIFIER "* ]]; then
+        DETECTED_GPU_IDENTIFIERS+=("$IDENTIFIER")
+      fi
+    done
+  fi
+
+  for INDEX in "${!CURRENT_IDENTIFIERS[@]}"; do
+    IDENTIFIER="${CURRENT_IDENTIFIERS[INDEX]}"
+    TEMPERATURE="${CURRENT_TEMPERATURES[INDEX]}"
+    GPU_TEMPERATURE_IDENTIFIERS+=("$IDENTIFIER")
+    GPU_TEMPERATURES+=("$TEMPERATURE")
+    if ! is_temperature_reading_valid "$TEMPERATURE"; then
+      GPU_TEMPERATURE_READINGS_VALID=false
+    fi
+  done
+
+  if [ "$GPU_TEMPERATURE_READINGS_VALID" == "true" ]; then
+    return 0
+  fi
+  return 1
+}
+
 # Read the CPUs' current temperatures from the lm-sensors utility
 # Usage : retrieve_CPU_temperatures_from_lm_sensors
 # Returns : one "<socket> <chip> <temperature>" line per populated socket, sorted by socket number,
@@ -3130,49 +3350,70 @@ function hottest_detected_CPU_temperature() {
   echo "$HOTTEST"
 }
 
-# Computes the fan speed (%) the ramp applies below CPU_TEMPERATURE_THRESHOLD when LINE_INTERPOLATION_ENABLED
-# is true, ramping linearly from DECIMAL_FAN_SPEED at CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION up to
-# DECIMAL_HIGH_FAN_SPEED at CPU_TEMPERATURE_THRESHOLD -- the shape #44 asked for : a step between the
-# user's usual speed and Dell's own fallback, instead of jumping straight from one to the other.
-#
-# Multiplies before it divides (FAN_SPEED_RANGE * TEMPERATURE_OFFSET / TEMPERATURE_RANGE), the one
-# arithmetic mistake that silently zeroes bash's integer division the other way round, and echoes rather
-# than returns : "return" hands back an exit CODE, capped at 255 and wrapping past it, which is not what
-# a caller capturing this with $(...) as a fan speed is asking for.
+# Return the hottest valid GPU reading across all supported devices, or empty when none is readable.
+# Usage : hottest_detected_GPU_temperature
+function hottest_detected_GPU_temperature() {
+  local HOTTEST=""
+  local GPU_TEMPERATURE NORMALIZED_GPU_TEMPERATURE
+  for GPU_TEMPERATURE in "${GPU_TEMPERATURES[@]}"; do
+    is_temperature_reading_valid "$GPU_TEMPERATURE" || continue
+    NORMALIZED_GPU_TEMPERATURE=$(normalize_decimal_value "$GPU_TEMPERATURE")
+    if [ -z "$HOTTEST" ] || [ "$NORMALIZED_GPU_TEMPERATURE" -gt "$HOTTEST" ]; then
+      HOTTEST=$NORMALIZED_GPU_TEMPERATURE
+    fi
+  done
+  echo "$HOTTEST"
+}
+
+# Apply one linear temperature-to-fan-speed curve. The CPU and GPU wrappers below supply their own
+# thresholds while sharing the same integer arithmetic and endpoint behavior. Multiplying before dividing
+# prevents bash's integer arithmetic from flattening most of the ramp to its base speed; output is echoed
+# because "return" would only provide an exit code.
+# Usage : compute_fan_speed_for_temperature_curve $TEMPERATURE $BASE_SPEED $HIGH_SPEED $START $THRESHOLD
+function compute_fan_speed_for_temperature_curve() {
+  local -r TEMPERATURE="$1"
+  local -r BASE_SPEED="$2"
+  local -r HIGH_SPEED="$3"
+  local -r START_TEMPERATURE="$4"
+  local -r HIGH_TEMPERATURE="$5"
+
+  if ! is_temperature_reading_valid "$TEMPERATURE"; then
+    echo "$BASE_SPEED"
+    return
+  fi
+
+  local -r NORMALIZED_TEMPERATURE=$(normalize_decimal_value "$TEMPERATURE")
+  if [ "$NORMALIZED_TEMPERATURE" -le "$START_TEMPERATURE" ]; then
+    echo "$BASE_SPEED"
+    return
+  fi
+  if [ "$NORMALIZED_TEMPERATURE" -ge "$HIGH_TEMPERATURE" ]; then
+    echo "$HIGH_SPEED"
+    return
+  fi
+
+  local -r TEMPERATURE_RANGE=$((HIGH_TEMPERATURE - START_TEMPERATURE))
+  local -r FAN_SPEED_RANGE=$((HIGH_SPEED - BASE_SPEED))
+  local -r TEMPERATURE_OFFSET=$((NORMALIZED_TEMPERATURE - START_TEMPERATURE))
+
+  echo $((BASE_SPEED + FAN_SPEED_RANGE * TEMPERATURE_OFFSET / TEMPERATURE_RANGE))
+}
+
+# Computes the CPU curve, preserving its public helper name and existing call sites.
 # Usage : compute_interpolated_fan_speed $CURRENT_CPU_TEMPERATURE
 # Returns : the fan speed (%) to apply this cycle
 function compute_interpolated_fan_speed() {
-  local -r CURRENT_CPU_TEMPERATURE="$1"
+  compute_fan_speed_for_temperature_curve \
+    "$1" "$DECIMAL_FAN_SPEED" "$DECIMAL_HIGH_FAN_SPEED" \
+    "$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" "$CPU_TEMPERATURE_THRESHOLD"
+}
 
-  # Fails safe to the base fan speed on a reading this function cannot trust, the same way
-  # is_any_CPU_overheating() does for the overheat decision -- reached only if a caller asks this
-  # function directly, hottest_detected_CPU_temperature() already having skipped such a reading
-  if ! is_temperature_reading_valid "$CURRENT_CPU_TEMPERATURE"; then
-    echo "$DECIMAL_FAN_SPEED"
-    return
-  fi
-
-  local -r NORMALIZED_CPU_TEMPERATURE=$(normalize_decimal_value "$CURRENT_CPU_TEMPERATURE")
-
-  # Below the start point, or at/above the threshold : the two ends of the ramp, clamped rather than
-  # left to the arithmetic below. The caller only ever reaches this function once is_any_CPU_overheating()
-  # has already said every CPU is at or under CPU_TEMPERATURE_THRESHOLD, so the upper clamp is not
-  # expected to fire in practice -- but a function this safety-relevant is right on its own terms, not
-  # only by construction of the one place that currently calls it
-  if [ "$NORMALIZED_CPU_TEMPERATURE" -le "$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" ]; then
-    echo "$DECIMAL_FAN_SPEED"
-    return
-  fi
-  if [ "$NORMALIZED_CPU_TEMPERATURE" -ge "$CPU_TEMPERATURE_THRESHOLD" ]; then
-    echo "$DECIMAL_HIGH_FAN_SPEED"
-    return
-  fi
-
-  local -r TEMPERATURE_RANGE=$((CPU_TEMPERATURE_THRESHOLD - CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION))
-  local -r FAN_SPEED_RANGE=$((DECIMAL_HIGH_FAN_SPEED - DECIMAL_FAN_SPEED))
-  local -r TEMPERATURE_OFFSET=$((NORMALIZED_CPU_TEMPERATURE - CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION))
-
-  echo $((DECIMAL_FAN_SPEED + FAN_SPEED_RANGE * TEMPERATURE_OFFSET / TEMPERATURE_RANGE))
+# Computes the independent GPU curve using the same baseline fan speed as the CPU curve.
+# Usage : compute_interpolated_GPU_fan_speed $CURRENT_GPU_TEMPERATURE
+function compute_interpolated_GPU_fan_speed() {
+  compute_fan_speed_for_temperature_curve \
+    "$1" "$DECIMAL_FAN_SPEED" "$DECIMAL_HIGH_GPU_FAN_SPEED" \
+    "$GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" "$GPU_TEMPERATURE_THRESHOLD"
 }
 
 # Prints, once at startup when the ramp is on, the fan speed compute_interpolated_fan_speed() would

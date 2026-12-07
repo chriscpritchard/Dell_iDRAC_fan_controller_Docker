@@ -25,6 +25,9 @@ function setup_test_context() {
   # previous test case exported) so every test starts from the same "off" state
   export HIGH_FAN_SPEED=""
   export CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=30
+  export HIGH_GPU_FAN_SPEED=""
+  export GPU_TEMPERATURE_THRESHOLD=85
+  export GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=50
   export CPU_TEMPERATURE_SOURCE=auto
   export CHECK_INTERVAL=5
   export MAXIMUM_IPMI_UNREACHABLE_DURATION="60s"
@@ -39,6 +42,10 @@ function setup_test_context() {
   IDRAC_LOGIN_STRING="lanplus -H $IDRAC_HOST -U $IDRAC_USERNAME -E"
   NETWORK_MODE=true
   CPU_TEMPERATURE_SOURCE_IN_USE="ipmi"
+  DETECTED_GPU_IDENTIFIERS=()
+  GPU_TEMPERATURE_IDENTIFIERS=()
+  GPU_TEMPERATURES=()
+  GPU_TEMPERATURE_READINGS_VALID=true
   # The repository itself : only provide_local_ipmi_device() moves it
   CONTROLLER_WORKING_DIRECTORY="$REPO_ROOT"
   # Set before the trap by the controller, so graceful_exit can read it whenever a signal lands
@@ -91,6 +98,12 @@ function setup_test_context() {
   export MOCK_IPMITOOL_POWER_STATUS="Chassis Power is on"
   export MOCK_SENSORS_CALL_LOG="$TEST_TEMPORARY_DIRECTORY/sensors_calls.log"
   : > "$MOCK_SENSORS_CALL_LOG"
+  export MOCK_INTEL_GPU_TOP_OUTPUT=""
+  export MOCK_NVIDIA_SMI_OUTPUT=""
+  export MOCK_NVIDIA_SMI_SECOND_OUTPUT=""
+  export MOCK_NVIDIA_SMI_SECOND_OUTPUT_SET=false
+  export MOCK_NVIDIA_SMI_SWITCH_AFTER_CALLS=1
+  export MOCK_ROCM_SMI_OUTPUT=""
   # Short enough to keep the suite fast, long enough for run_controller to stop
   # the controller while it is idle between two cycles rather than mid-cycle
   export MOCK_SLEEP_SECONDS="0.25"

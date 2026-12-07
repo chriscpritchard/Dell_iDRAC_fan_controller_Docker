@@ -24,6 +24,8 @@ readonly FALLBACK_CPU_TEMPERATURE_THRESHOLD=50
 # "high" value genuinely exceeds this would reopen the number, and none is known to exist (issue #326)
 readonly MINIMUM_PLAUSIBLE_CPU_TEMPERATURE_THRESHOLD=20
 readonly MAXIMUM_PLAUSIBLE_CPU_TEMPERATURE_THRESHOLD=125
+readonly MINIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD=20
+readonly MAXIMUM_PLAUSIBLE_GPU_TEMPERATURE_THRESHOLD=125
 
 # Bounds of the fan speed, as a percentage of the fans' duty cycle. Dell's raw command takes a byte,
 # so the same setting is also accepted in hexadecimal, and the maximum is 0x64 in that notation --

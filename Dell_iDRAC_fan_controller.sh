@@ -280,6 +280,66 @@ if $LINE_INTERPOLATION_ENABLED; then
   fi
 fi
 
+# HIGH_GPU_FAN_SPEED independently enables a GPU temperature curve. Its endpoints are explicit rather
+# than auto-detected because GPU models expose different thermal limits. When enabled, the server's
+# existing FAN_SPEED is the curve's base and HIGH_GPU_FAN_SPEED is its upper endpoint.
+if [ -z "$HIGH_GPU_FAN_SPEED" ]; then
+  readonly GPU_LINE_INTERPOLATION_ENABLED=false
+else
+  readonly GPU_LINE_INTERPOLATION_ENABLED=true
+fi
+
+if $GPU_LINE_INTERPOLATION_ENABLED; then
+  validate_fan_speed_parameter "HIGH_GPU_FAN_SPEED" "$HIGH_GPU_FAN_SPEED"
+  convert_fan_speed_parameter "$HIGH_GPU_FAN_SPEED"
+  readonly DECIMAL_HIGH_GPU_FAN_SPEED="$DECIMAL_SPEED"
+
+  GPU_TEMPERATURE_THRESHOLD="${GPU_TEMPERATURE_THRESHOLD//[[:space:]]/}"
+  GPU_TEMPERATURE_THRESHOLD="${GPU_TEMPERATURE_THRESHOLD#[\"\']}"
+  GPU_TEMPERATURE_THRESHOLD="${GPU_TEMPERATURE_THRESHOLD%[\"\']}"
+  GPU_TEMPERATURE_THRESHOLD="${GPU_TEMPERATURE_THRESHOLD#+}"
+  GPU_TEMPERATURE_THRESHOLD="${GPU_TEMPERATURE_THRESHOLD:-85}"
+  validate_GPU_temperature_threshold_parameter "GPU_TEMPERATURE_THRESHOLD" "$GPU_TEMPERATURE_THRESHOLD"
+  readonly GPU_TEMPERATURE_THRESHOLD=$((10#$GPU_TEMPERATURE_THRESHOLD))
+
+  GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION="${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION//[[:space:]]/}"
+  GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION="${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION#[\"\']}"
+  GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION="${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION%[\"\']}"
+  GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION="${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION#+}"
+  GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION="${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION:-50}"
+  validate_GPU_temperature_threshold_to_start_line_interpolation_parameter \
+    "GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" \
+    "$GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION"
+  readonly GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=$((10#$GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION))
+
+  if [ "$GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" -ge "$GPU_TEMPERATURE_THRESHOLD" ]; then
+    print_configuration_error_and_exit "GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" \
+      "${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION}°C" \
+      "lower than GPU_TEMPERATURE_THRESHOLD (currently ${GPU_TEMPERATURE_THRESHOLD}°C), the point the GPU fan ramp climbs towards"
+  fi
+  if [ "$DECIMAL_HIGH_GPU_FAN_SPEED" -le "$DECIMAL_FAN_SPEED" ]; then
+    print_configuration_error_and_exit "HIGH_GPU_FAN_SPEED" "${DECIMAL_HIGH_GPU_FAN_SPEED}%" \
+      "higher than FAN_SPEED (currently ${DECIMAL_FAN_SPEED}%), the point the GPU fan ramp climbs from"
+  fi
+fi
+
+# GPU readings come from the container host, not the iDRAC. In network mode they may only drive this
+# server's fans once the existing serial-number check proves both are the same machine.
+GPU_TEMPERATURE_MONITORING_ENABLED=false
+GPU_TEMPERATURE_MONITORING_DISABLED_REASON=""
+if $GPU_LINE_INTERPOLATION_ENABLED; then
+  if ! $NETWORK_MODE || is_this_container_running_on_the_controlled_server; then
+    GPU_TEMPERATURE_MONITORING_ENABLED=true
+  else
+    GPU_TEMPERATURE_MONITORING_DISABLED_REASON="the container host could not be proven to be the server controlled by this iDRAC"
+    print_warning "GPU fan curve is disabled because $GPU_TEMPERATURE_MONITORING_DISABLED_REASON"
+  fi
+fi
+DETECTED_GPU_IDENTIFIERS=()
+GPU_TEMPERATURE_IDENTIFIERS=()
+GPU_TEMPERATURES=()
+GPU_TEMPERATURE_READINGS_VALID=true
+
 # CPU temperature indexes are gone: retrieve_temperatures() now locates each CPU by its IPMI entity ID
 # instead of counting values, which no longer depends on the server generation
 
@@ -295,6 +355,15 @@ if $LINE_INTERPOLATION_ENABLED; then
   print_line_interpolation_chart
 else
   echo "Fan speed interpolation: Disabled"
+fi
+if $GPU_LINE_INTERPOLATION_ENABLED; then
+  if $GPU_TEMPERATURE_MONITORING_ENABLED; then
+    echo "GPU fan curve: Enabled (ramps from $DECIMAL_FAN_SPEED% at ${GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION}°C up to $DECIMAL_HIGH_GPU_FAN_SPEED% at ${GPU_TEMPERATURE_THRESHOLD}°C, based on the hottest detected GPU; the higher CPU/GPU speed is applied)"
+  else
+    echo "GPU fan curve: Disabled ($GPU_TEMPERATURE_MONITORING_DISABLED_REASON)"
+  fi
+else
+  echo "GPU fan curve: Disabled"
 fi
 echo "CPU temperature threshold: ${CPU_TEMPERATURE_THRESHOLD}°C${CPU_TEMPERATURE_THRESHOLD_SOURCE}"
 echo "CPU temperature source: $CPU_TEMPERATURE_SOURCE_DESCRIPTION"
@@ -644,10 +713,31 @@ while true; do
     retrieve_temperatures "$SDR_TEMPERATURE_DATA"
   fi
 
+  GPU_TEMPERATURE_FAILURE=false
+  GPU_TEMPERATURE_AVAILABLE=false
+  HOTTEST_GPU_TEMPERATURE=""
+  if $GPU_TEMPERATURE_MONITORING_ENABLED; then
+    GPU_TEMPERATURE_DATA=$(retrieve_GPU_temperatures)
+    if update_GPU_temperature_readings "$GPU_TEMPERATURE_DATA"; then
+      HOTTEST_GPU_TEMPERATURE=$(hottest_detected_GPU_temperature)
+      if [ -n "$HOTTEST_GPU_TEMPERATURE" ]; then
+        GPU_TEMPERATURE_AVAILABLE=true
+      fi
+    else
+      GPU_TEMPERATURE_FAILURE=true
+    fi
+  fi
+
   # Initialize a variable to store the comments displayed when the fan control profile changed
   COMMENT=" -"
-  # Check if any of the detected CPUs is overheating then apply Dell default dynamic fan control profile if true
+  CPU_TEMPERATURE_FAILURE=false
   if is_any_CPU_overheating; then
+    CPU_TEMPERATURE_FAILURE=true
+  fi
+
+  # An unreadable GPU sensor after that GPU was detected is just as unsafe as an unreadable CPU:
+  # hand control back to Dell rather than leave the fans at a possibly inadequate user speed.
+  if $CPU_TEMPERATURE_FAILURE || $GPU_TEMPERATURE_FAILURE; then
     apply_Dell_default_fan_control_profile
 
     if ! $IS_DELL_DEFAULT_FAN_CONTROL_PROFILE_APPLIED || $IS_FIRST_MONITORING_CYCLE; then
@@ -657,23 +747,44 @@ while true; do
       # with its reading so the comment can tell "too high" from "could not be read"
       if (( ${#OVERHEATING_CPUS_AND_TEMPERATURES[@]} > 0 )); then
         COMMENT=$(build_fan_control_fallback_comment "${OVERHEATING_CPUS_AND_TEMPERATURES[@]}")
+      elif $GPU_TEMPERATURE_FAILURE; then
+        COMMENT="GPU temperature could not be read, $(fan_control_comment_clause "Dell default dynamic fan control profile applied for safety")"
       else
         COMMENT="No CPU temperature could be read, $(fan_control_comment_clause "Dell default dynamic fan control profile applied for safety")"
       fi
     fi
   else
     # Every detected CPU is already known, by is_any_CPU_overheating() above, to be at or under
-    # CPU_TEMPERATURE_THRESHOLD. Below it, LINE_INTERPOLATION_ENABLED only changes WHICH speed
-    # apply_user_fan_control_profile() is asked for -- FAN_SPEED itself, or a point of the ramp towards
-    # HIGH_FAN_SPEED -- never whether the fallback further up applies, so the two share everything else :
-    # the refusal memory, the per-fan identifier walk and the hand-back to Dell all still apply
+    # CPU_TEMPERATURE_THRESHOLD. The CPU and GPU curves only change WHICH speed
+    # apply_user_fan_control_profile() is asked for; the higher request wins, while the CPU threshold's
+    # fallback above and all existing refusal handling remain unchanged.
     APPLIED_PROFILE_CLAUSE="user's fan control profile applied"
+    CPU_FAN_SPEED_TO_APPLY="$DECIMAL_FAN_SPEED"
+    GPU_FAN_SPEED_TO_APPLY="$DECIMAL_FAN_SPEED"
+    DECIMAL_FAN_SPEED_TO_APPLY="$DECIMAL_FAN_SPEED"
+    WINNING_TEMPERATURE_SOURCE="CPU"
+
     if $LINE_INTERPOLATION_ENABLED; then
       HOTTEST_CPU_TEMPERATURE=$(hottest_detected_CPU_temperature)
-      DECIMAL_FAN_SPEED_TO_APPLY=$(compute_interpolated_fan_speed "$HOTTEST_CPU_TEMPERATURE")
+      CPU_FAN_SPEED_TO_APPLY=$(compute_interpolated_fan_speed "$HOTTEST_CPU_TEMPERATURE")
+      DECIMAL_FAN_SPEED_TO_APPLY="$CPU_FAN_SPEED_TO_APPLY"
+    fi
+    if $GPU_LINE_INTERPOLATION_ENABLED && $GPU_TEMPERATURE_MONITORING_ENABLED && $GPU_TEMPERATURE_AVAILABLE; then
+      GPU_FAN_SPEED_TO_APPLY=$(compute_interpolated_GPU_fan_speed "$HOTTEST_GPU_TEMPERATURE")
+      if [ "$GPU_FAN_SPEED_TO_APPLY" -gt "$DECIMAL_FAN_SPEED_TO_APPLY" ]; then
+        DECIMAL_FAN_SPEED_TO_APPLY="$GPU_FAN_SPEED_TO_APPLY"
+        WINNING_TEMPERATURE_SOURCE="GPU"
+      fi
+    fi
+
+    if [ "$DECIMAL_FAN_SPEED_TO_APPLY" -gt "$DECIMAL_FAN_SPEED" ]; then
       HEXADECIMAL_FAN_SPEED_TO_APPLY=$(convert_decimal_value_to_hexadecimal "$DECIMAL_FAN_SPEED_TO_APPLY")
       apply_user_fan_control_profile "$DECIMAL_FAN_SPEED_TO_APPLY" "$HEXADECIMAL_FAN_SPEED_TO_APPLY" "User interpolated fan profile"
-      APPLIED_PROFILE_CLAUSE="interpolated fan control profile applied (${DECIMAL_FAN_SPEED_TO_APPLY}%)"
+      if [ "$WINNING_TEMPERATURE_SOURCE" == "GPU" ]; then
+        APPLIED_PROFILE_CLAUSE="GPU interpolated fan control profile applied (${DECIMAL_FAN_SPEED_TO_APPLY}%)"
+      else
+        APPLIED_PROFILE_CLAUSE="interpolated fan control profile applied (${DECIMAL_FAN_SPEED_TO_APPLY}%)"
+      fi
     else
       apply_user_fan_control_profile
     fi
@@ -690,6 +801,26 @@ while true; do
       else
         COMMENT="All CPU temperatures are now OK (<= $CPU_TEMPERATURE_THRESHOLD°C), $(fan_control_comment_clause "$APPLIED_PROFILE_CLAUSE")."
       fi
+    fi
+  fi
+
+  if $GPU_TEMPERATURE_MONITORING_ENABLED; then
+    if $GPU_TEMPERATURE_FAILURE; then
+      if ! $CPU_TEMPERATURE_FAILURE; then
+        COMMENT="GPU temperature could not be read, $(fan_control_comment_clause "Dell default dynamic fan control profile applied for safety")"
+      elif [[ "$COMMENT" != *"GPU temperature"* ]]; then
+        COMMENT+="; GPU temperature could not be read"
+      fi
+    elif $GPU_TEMPERATURE_AVAILABLE; then
+      if [ "$COMMENT" == " -" ]; then
+        COMMENT="GPU ${HOTTEST_GPU_TEMPERATURE}°C"
+      else
+        COMMENT+="; GPU ${HOTTEST_GPU_TEMPERATURE}°C"
+      fi
+    elif [ "$COMMENT" == " -" ]; then
+      COMMENT="GPU temperature unavailable (no supported GPU detected)"
+    else
+      COMMENT+="; GPU temperature unavailable (no supported GPU detected)"
     fi
   fi
 
