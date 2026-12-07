@@ -110,6 +110,9 @@ docker run -d \
   -e CPU_TEMPERATURE_THRESHOLD=<decimal temperature threshold in °C, from 20 to 125, or auto> \
   -e HIGH_FAN_SPEED=<fan speed in %, from 0 to 100, or hexadecimal from 0x00 to 0x64, higher than FAN_SPEED ; setting it turns line interpolation on> \
   -e CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<decimal temperature in °C, from 20 to 125, lower than CPU_TEMPERATURE_THRESHOLD> \
+  -e HIGH_GPU_FAN_SPEED=<optional GPU fan speed in %, or hexadecimal, higher than FAN_SPEED ; setting it turns the GPU curve on> \
+  -e GPU_TEMPERATURE_THRESHOLD=<GPU curve endpoint in °C, from 20 to 125> \
+  -e GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<GPU curve start in °C, below GPU_TEMPERATURE_THRESHOLD> \
   -e CPU_TEMPERATURE_SOURCE=<auto, ipmi or lm-sensors> \
   -e CHECK_INTERVAL=<seconds between each check, or a suffixed duration like 5m, up to 15 minutes> \
   -e MAXIMUM_IPMI_UNREACHABLE_DURATION=<how long the iDRAC may stay unreachable before exiting, in seconds or suffixed like 5m, or empty> \
@@ -134,6 +137,9 @@ docker run -d \
   -e CPU_TEMPERATURE_THRESHOLD=<decimal temperature threshold in °C, from 20 to 125, or auto> \
   -e HIGH_FAN_SPEED=<fan speed in %, from 0 to 100, or hexadecimal from 0x00 to 0x64, higher than FAN_SPEED ; setting it turns line interpolation on> \
   -e CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<decimal temperature in °C, from 20 to 125, lower than CPU_TEMPERATURE_THRESHOLD> \
+  -e HIGH_GPU_FAN_SPEED=<optional GPU fan speed in %, or hexadecimal, higher than FAN_SPEED ; setting it turns the GPU curve on> \
+  -e GPU_TEMPERATURE_THRESHOLD=<GPU curve endpoint in °C, from 20 to 125> \
+  -e GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<GPU curve start in °C, below GPU_TEMPERATURE_THRESHOLD> \
   -e CPU_TEMPERATURE_SOURCE=<auto, ipmi or lm-sensors> \
   -e CHECK_INTERVAL=<seconds between each check, or a suffixed duration like 5m, up to 15 minutes> \
   -e MAXIMUM_IPMI_UNREACHABLE_DURATION=<how long the iDRAC may stay unreachable before exiting, in seconds or suffixed like 5m, or empty> \
@@ -162,6 +168,9 @@ services:
       - CPU_TEMPERATURE_THRESHOLD=<decimal temperature threshold in °C, from 20 to 125, or auto>
       - HIGH_FAN_SPEED=<fan speed in %, from 0 to 100, or hexadecimal from 0x00 to 0x64, higher than FAN_SPEED ; setting it turns line interpolation on>
       - CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<decimal temperature in °C, from 20 to 125, lower than CPU_TEMPERATURE_THRESHOLD>
+      - HIGH_GPU_FAN_SPEED=<optional GPU fan speed in %, or hexadecimal, higher than FAN_SPEED ; setting it turns the GPU curve on>
+      - GPU_TEMPERATURE_THRESHOLD=<GPU curve endpoint in °C, from 20 to 125>
+      - GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<GPU curve start in °C, below GPU_TEMPERATURE_THRESHOLD>
       - CPU_TEMPERATURE_SOURCE=<auto, ipmi or lm-sensors>
       - CHECK_INTERVAL=<seconds between each check, or a suffixed duration like 5m, up to 15 minutes>
       - MAXIMUM_IPMI_UNREACHABLE_DURATION=<how long the iDRAC may stay unreachable before exiting, in seconds or suffixed like 5m, or empty>
@@ -191,6 +200,9 @@ services:
       - CPU_TEMPERATURE_THRESHOLD=<decimal temperature threshold in °C, from 20 to 125, or auto>
       - HIGH_FAN_SPEED=<fan speed in %, from 0 to 100, or hexadecimal from 0x00 to 0x64, higher than FAN_SPEED ; setting it turns line interpolation on>
       - CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<decimal temperature in °C, from 20 to 125, lower than CPU_TEMPERATURE_THRESHOLD>
+      - HIGH_GPU_FAN_SPEED=<optional GPU fan speed in %, or hexadecimal, higher than FAN_SPEED ; setting it turns the GPU curve on>
+      - GPU_TEMPERATURE_THRESHOLD=<GPU curve endpoint in °C, from 20 to 125>
+      - GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<GPU curve start in °C, below GPU_TEMPERATURE_THRESHOLD>
       - CPU_TEMPERATURE_SOURCE=<auto, ipmi or lm-sensors>
       - CHECK_INTERVAL=<seconds between each check, or a suffixed duration like 5m, up to 15 minutes>
       - MAXIMUM_IPMI_UNREACHABLE_DURATION=<how long the iDRAC may stay unreachable before exiting, in seconds or suffixed like 5m, or empty>
@@ -263,7 +275,7 @@ Every parameter has a default value except `IDRAC_USERNAME` and `IDRAC_PASSWORD`
   - Automatic detection needs `lm-sensors` to be describing the controlled server. In `"local"` mode that is true by construction. In network mode it is true only when the container can be **shown** to be running on the server `IDRAC_HOST` names — the same serial number comparison the CPU readings rest on ([#465](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/issues/465), extended to the threshold in [#473](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/issues/473)) — and anything short of a proven match falls back to the default rather than guessing. It also requires your Docker host's kernel to expose CPU temperatures through `/sys` (the `coretemp` module).
   - Automatic detection only works on **Intel** CPUs. AMD's `k10temp` driver publishes no "high" value at all on Zen parts (every EPYC server), and on older parts it publishes a fixed 70°C that is a Linux driver constant rather than an AMD specification, so it is deliberately ignored. AMD servers use the fallback value below.
   - Whenever the threshold can't be detected, the container falls back to 50(°C) and logs why at startup.
-  - :warning: **This default changed in v1.28.** Versions up to v1.27 used a fixed 50°C. On Intel servers in "local" mode, "auto" typically resolves to a **higher** value (roughly 62 to 96°C depending on the CPU model — read the exact one from the startup log), so the fans stay at `FAN_SPEED` longer than they used to before Dell's profile takes over. This matches what your CPU actually asks for, but it also means the whole chassis runs at `FAN_SPEED` for longer, and the CPU is the only component this container watches. If you were relying on the old behaviour, set `CPU_TEMPERATURE_THRESHOLD=50` explicitly.
+  - :warning: **This default changed in v1.28.** Versions up to v1.27 used a fixed 50°C. On Intel servers in "local" mode, "auto" typically resolves to a **higher** value (roughly 62 to 96°C depending on the CPU model — read the exact one from the startup log), so the fans stay at `FAN_SPEED` longer than they used to before Dell's profile takes over. This matches what your CPU actually asks for, but it also means the whole chassis runs at `FAN_SPEED` for longer. The controller watches GPUs only when you opt into the GPU curve described below. If you were relying on the old behaviour, set `CPU_TEMPERATURE_THRESHOLD=50` explicitly.
   - :warning: **The accepted range is also new in v1.28.** Versions up to v1.27 took any integer, so a value such as `160` was accepted and simply never reached — the container ran with its overheat fallback unable to fire, while printing that threshold at startup as though something were being supervised. From v1.28 it stops the container at startup instead, and a `restart: unless-stopped` policy then restarts it straight into the same refusal, which reads as a container flapping rather than as a configuration mistake. Set the temperature your CPUs should not exceed, or `auto`.
 - `HIGH_FAN_SPEED` parameter is the fan speed the ramp reaches once the hottest detected CPU reaches `CPU_TEMPERATURE_THRESHOLD`, in the same notation as `FAN_SPEED` (a decimal percentage from 0 to 100, or the same value in hexadecimal from 0x00 to 0x64), instead of jumping straight from `FAN_SPEED` to the Dell default fan control profile the moment `CPU_TEMPERATURE_THRESHOLD` is crossed ([issue #44](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/issues/44)). It has **no default value** : the image ships none, and setting it is what turns line interpolation on — a container that never mentions it behaves exactly as one that predates this feature. It must be higher than `FAN_SPEED`, and the container refuses to start otherwise. `CPU_TEMPERATURE_THRESHOLD` still applies unchanged as the final safety fallback : this parameter only changes what happens below it.
   - The ramp is driven by the hottest of every CPU this container detects, whichever socket it is on and however many the server has.
@@ -282,6 +294,13 @@ Every parameter has a default value except `IDRAC_USERNAME` and `IDRAC_PASSWORD`
     | 70°C | 50%, or Dell's default profile the very next cycle a reading is still at or above the threshold |
 
     The container prints the same shape as a small ASCII chart at startup, once for the values actually configured, so the ramp can be read at a glance without doing the arithmetic by hand.
+- `HIGH_GPU_FAN_SPEED` enables an independent GPU temperature ramp. It uses `FAN_SPEED` as its base and reaches this value at `GPU_TEMPERATURE_THRESHOLD`; it must be higher than `FAN_SPEED`. The GPU and CPU ramps are calculated separately and the controller applies whichever asks for the **higher** fan speed. The CPU threshold retains its existing safety behavior of handing control back to Dell. The GPU threshold is the top of its ramp, not a separate Dell-profile fallback.
+- `GPU_TEMPERATURE_THRESHOLD` is the configured GPU temperature (whole degrees Celsius, 20 to 125) where the GPU ramp reaches `HIGH_GPU_FAN_SPEED`. Its default is 85°C.
+- `GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION` is where the GPU ramp starts climbing above `FAN_SPEED`; it must be lower than `GPU_TEMPERATURE_THRESHOLD`. Its default is 50°C. Both GPU thresholds are only validated and used when `HIGH_GPU_FAN_SPEED` is set, so the GPU curve is off by default.
+  - The controller uses the hottest GPU reading it can retrieve. Intel GPU presence is checked with `intel_gpu_top -L`; temperatures come from the Intel `i915` or `xe` chips in `sensors -u`. NVIDIA readings come from `nvidia-smi`. AMD readings come from `rocm-smi --showtemp` when available, or from `amdgpu` entries in `sensors -u` otherwise. Decimal readings are truncated to whole degrees Celsius.
+  - GPU readings describe the machine running the container. In network mode the GPU curve is disabled unless the existing serial-number check proves that host is the server controlled by the iDRAC. In local mode GPU readings are eligible by construction.
+  - Expose the GPU devices to the container: Intel and AMD generally need `/dev/dri`; AMD ROCm also needs `/dev/kfd`; NVIDIA needs the NVIDIA Container Toolkit and its GPU runtime (for example `--gpus all`). The image includes `intel_gpu_top` and `lm-sensors`; NVIDIA supplies `nvidia-smi` through its container runtime, and `rocm-smi` is optional. Verify the readings from inside the container before relying on the curve.
+  - If no supported GPU is detected, CPU-based control continues normally. Once a GPU has been detected, a missing or invalid reading for any detected GPU hands control back to Dell's default dynamic fan profile for safety; the curve resumes when every detected GPU reports a valid temperature again.
 - `CPU_TEMPERATURE_SOURCE` parameter selects where the CPU temperatures the container supervises are read from. **Default** value is "auto".
   - `auto` reads them from your iDRAC, and falls back to [`lm-sensors`](https://github.com/lm-sensors/lm-sensors) only if your iDRAC turns out to report no CPU temperature **at all**. Some older iDRACs accept Dell's raw fan control commands but answer nothing usable to a temperature query ([issue #216](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/issues/216)) : on those, the container used to be able to do nothing but hand the fans back to Dell's own profile forever. The fallback is tried on the check that found no sensor, just before the container would otherwise refuse to run over it, and it is logged when it engages. One check is enough to conclude: an iDRAC that exposes no processor entity does so on every check rather than on that one, which is the same reason the container refuses instead of retrying. Once engaged it stays for the life of the container, that being a property of the firmware rather than a passing condition, and changing the meaning of the table's numbers mid-run would be worse than keeping a source that works.
   - `ipmi` never reads `lm-sensors`, whatever your iDRAC reports. Set it if you want the source to be the iDRAC and nothing else.
@@ -501,7 +520,7 @@ If your iDRAC reports **no** readable CPU temperature sensor at all, the contain
 /!\ Error /!\ No CPU temperature sensor could be read from DELL PowerEdge R730xd, and every PowerEdge has at least one CPU.
 ```
 
-`MONITORING_ONLY_MODE=true` is the exception: it drives no fan, so a CPU it cannot read costs it a column and nothing else. It keeps running and logs the chassis temperatures it *can* read, with no CPU column in the table:
+`MONITORING_ONLY_MODE=true` is the exception: it drives no fan, so a CPU it cannot read costs it a column and nothing else. It keeps running and logs the chassis temperatures it *can* read, and any configured GPU temperature, with no CPU column in the table:
 
 ```
 No CPU temperature sensor detected, only the chassis temperatures will be monitored.
@@ -571,6 +590,9 @@ export FAN_SPEED=<fan speed in %, from 0 to 100, or hexadecimal from 0x00 to 0x6
 export CPU_TEMPERATURE_THRESHOLD=<decimal temperature threshold in °C, from 20 to 125, or auto>
 export HIGH_FAN_SPEED=<fan speed in %, from 0 to 100, or hexadecimal from 0x00 to 0x64, higher than FAN_SPEED ; setting it turns line interpolation on>
 export CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<decimal temperature in °C, from 20 to 125, lower than CPU_TEMPERATURE_THRESHOLD>
+export HIGH_GPU_FAN_SPEED=<optional GPU fan speed in %, or hexadecimal, higher than FAN_SPEED ; setting it turns the GPU curve on>
+export GPU_TEMPERATURE_THRESHOLD=<GPU curve endpoint in °C, from 20 to 125; default 85>
+export GPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=<GPU curve start in °C, below GPU_TEMPERATURE_THRESHOLD; default 50>
 export CPU_TEMPERATURE_SOURCE=<auto, ipmi or lm-sensors>
 export CHECK_INTERVAL=<seconds between each check, or a suffixed duration like 5m, up to 15 minutes>
 export MAXIMUM_IPMI_UNREACHABLE_DURATION=<how long the iDRAC may stay unreachable before exiting, in seconds or suffixed like 5m, or empty>
